@@ -45,10 +45,10 @@ class ModelConfig:
     layer_history_decay: float = 0.9
     anchor_layers: Tuple[int, ...] = ()
     anchor_after_hops: Optional[Tuple[int, ...]] = None
-    static_layers: bool = False
+    static_layers: bool = True
 
     norm_eps: float = 1e-6
-    final_norm: bool = False
+    final_norm: bool = True
     final_norm_init: float = 1.0
     logit_softcap: float = 0.0
 
@@ -149,8 +149,12 @@ class ModelConfig:
                         )
             if len(self.anchor_after_hops) != len(self.anchor_layers):
                 raise ValueError("anchor_after_hops must match anchor_layers")
-            if any(i < 0 or i > sum(self.routed_block_hops) for i in self.anchor_after_hops):
-                raise ValueError("anchor_after_hops must be within the routed block boundaries")
+            if any(
+                i < 0 or i > sum(self.routed_block_hops) for i in self.anchor_after_hops
+            ):
+                raise ValueError(
+                    "anchor_after_hops must be within the routed block boundaries"
+                )
             if tuple(sorted(self.anchor_after_hops)) != self.anchor_after_hops:
                 raise ValueError("anchor_after_hops must be nondecreasing")
         elif self.anchor_after_hops is not None:
@@ -194,7 +198,9 @@ class ModelConfig:
 
     @property
     def routed_block_hops(self) -> Tuple[int, ...]:
-        return tuple(self.layers_per_routed_block for _ in range(self.num_routed_blocks))
+        return tuple(
+            self.layers_per_routed_block for _ in range(self.num_routed_blocks)
+        )
 
     @property
     def total_layer_executions(self) -> int:
@@ -347,8 +353,8 @@ class LinearAttention(nn.Module):
         batch, seq_len, _ = x.shape
         qkv = self.qkv(x).view(batch, seq_len, 3, self.n_heads, self.head_dim)
         q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
-        q = (F.elu(q.float()) + 1.0)
-        k = (F.elu(k.float()) + 1.0)
+        q = F.elu(q.float()) + 1.0
+        k = F.elu(k.float()) + 1.0
         v = v.float()
 
         summary = q.new_zeros(batch, self.n_heads, self.head_dim, self.head_dim)
@@ -364,9 +370,7 @@ class LinearAttention(nn.Module):
             cumulative_normalizer = normalizer.unsqueeze(2) + torch.cumsum(
                 k_chunk.sum(dim=-1), dim=2
             ).unsqueeze(-1)
-            numerator = torch.einsum(
-                "bhld,bhlde->bhle", q_chunk, cumulative_kv
-            )
+            numerator = torch.einsum("bhld,bhlde->bhle", q_chunk, cumulative_kv)
             denominator = (q_chunk * cumulative_normalizer).sum(dim=-1)
             outputs.append(numerator / denominator.unsqueeze(-1).clamp_min(1e-6))
             summary = summary + kv.sum(dim=2)
@@ -395,9 +399,7 @@ class LayerRouter(nn.Module):
         self.num_routed_blocks = cfg.num_routed_blocks
         self.proj = nn.Linear(cfg.d_model, cfg.n_layers, bias=True)
         self.layer_embedding = nn.Embedding(cfg.n_layers + 1, cfg.d_model)
-        self.position_embedding = nn.Embedding(
-            cfg.layers_per_routed_block, cfg.d_model
-        )
+        self.position_embedding = nn.Embedding(cfg.layers_per_routed_block, cfg.d_model)
         self.transition_bias = nn.Parameter(torch.zeros(cfg.n_layers + 1, cfg.n_layers))
         self.block_embedding = (
             nn.Embedding(cfg.num_routed_blocks, cfg.d_model)
@@ -806,9 +808,7 @@ class MetaModel(nn.Module):
                     logits / self.cfg.layer_router_temperature, dim=-1
                 )
                 if self.training and self.cfg.layer_gumbel:
-                    gumbel_uniform = torch.rand_like(logits).clamp_(
-                        1e-6, 1.0 - 1e-6
-                    )
+                    gumbel_uniform = torch.rand_like(logits).clamp_(1e-6, 1.0 - 1e-6)
                     gumbel = -torch.log(-torch.log(gumbel_uniform))
                     sample_scores = torch.softmax(
                         (logits + gumbel) / self.cfg.layer_router_temperature,
@@ -818,30 +818,28 @@ class MetaModel(nn.Module):
                     sample_scores = scores
 
                 dest = sample_scores.argmax(dim=-1)
-                selected_weight = sample_scores.gather(
-                    1, dest.unsqueeze(1)
-                ).squeeze(1)
+                selected_weight = sample_scores.gather(1, dest.unsqueeze(1)).squeeze(1)
                 gate = selected_weight + (1.0 - selected_weight).detach()
-                current_counts = torch.bincount(
-                    dest, minlength=n_layers
-                ).to(state.dtype)
+                current_counts = torch.bincount(dest, minlength=n_layers).to(
+                    state.dtype
+                )
 
                 current_frequency = current_counts / batch
-                history = self.layer_router.route_history[
-                    block_id, position
-                ].detach()
+                history = self.layer_router.route_history[block_id, position].detach()
                 history_fraction = (
                     self.cfg.layer_history_decay * history
                     + (1.0 - self.cfg.layer_history_decay) * current_frequency
                 )
                 uniform = state.new_zeros(n_layers)
                 uniform[list(block_layers)] = 1.0 / len(block_layers)
-                history_weight = 1.0 + len(block_layers) * (
-                    history_fraction - uniform
-                ).abs()
-                balance_sum = balance_sum + len(block_layers) ** 2 * (
-                    history_weight * (scores.mean(dim=0) - uniform).square()
-                ).sum()
+                history_weight = (
+                    1.0 + len(block_layers) * (history_fraction - uniform).abs()
+                )
+                balance_sum = (
+                    balance_sum
+                    + len(block_layers) ** 2
+                    * (history_weight * (scores.mean(dim=0) - uniform).square()).sum()
+                )
                 balance_terms += 1
                 history_updates[block_id, position] += current_counts
                 counts += current_counts.to(torch.long)
@@ -849,9 +847,11 @@ class MetaModel(nn.Module):
                 available_mask.scatter_(1, dest.unsqueeze(1), False)
                 if collect_metrics:
                     scores_detached = scores.detach()
-                    block_entropy = -(
-                        scores_detached.clamp_min(1e-8).log() * scores_detached
-                    ).sum(dim=-1).mean()
+                    block_entropy = (
+                        -(scores_detached.clamp_min(1e-8).log() * scores_detached)
+                        .sum(dim=-1)
+                        .mean()
+                    )
                     entropy_sum += block_entropy / torch.log(
                         torch.tensor(
                             max(len(block_layers), 2),
@@ -882,18 +882,16 @@ class MetaModel(nn.Module):
                 dist.all_reduce(history_updates, op=dist.ReduceOp.SUM)
                 world_size = dist.get_world_size()
             batch_frequency = history_updates / (batch * world_size)
-            self.layer_router.route_history.mul_(
-                self.cfg.layer_history_decay
-            ).add_(batch_frequency, alpha=1.0 - self.cfg.layer_history_decay)
+            self.layer_router.route_history.mul_(self.cfg.layer_history_decay).add_(
+                batch_frequency, alpha=1.0 - self.cfg.layer_history_decay
+            )
 
         if self.cfg.anchor_layers:
             delta, aux_moe = self._run_layer(self.cfg.anchor_layers[-1], state)
             state = state + delta
             aux = aux + aux_moe
 
-        balance = (
-            balance_sum / max(balance_terms, 1)
-        ) * self.cfg.layer_balance_coef
+        balance = (balance_sum / max(balance_terms, 1)) * self.cfg.layer_balance_coef
         aux = aux + balance
 
         if collect_metrics:
@@ -933,9 +931,7 @@ class MetaModel(nn.Module):
                     "route_reuse_penalty": state.new_zeros(()),
                     "route_max_visits": state.new_ones(()),
                     "route_path_diversity": state.new_tensor(
-                        torch.unique(
-                            torch.cat(order_history, dim=1), dim=0
-                        ).shape[0]
+                        torch.unique(torch.cat(order_history, dim=1), dim=0).shape[0]
                         / batch,
                         dtype=state.dtype,
                     ),
